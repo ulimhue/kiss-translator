@@ -875,6 +875,7 @@ const executeApiTranslate = async ({
           onStreamChunk({
             id: item.id,
             text: item.partialText,
+            ...(item.isSegmentComplete && { isSegmentComplete: true }),
             isComplete: false,
           });
         }
@@ -1105,6 +1106,7 @@ const executeApiSubtitle = async ({
   events = [],
   apiSetting,
   docInfo,
+  previousCues,
   onSubtitleChunk,
   signal,
 }) => {
@@ -1189,6 +1191,7 @@ const executeApiSubtitle = async ({
     to: toLang,
     apiSetting,
     docInfo,
+    ...(previousCues?.length && { previousCues }),
     onSubtitleChunk,
     signal,
   });

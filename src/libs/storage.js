@@ -5,6 +5,7 @@ import {
   STOKEY_SETTING_OLD,
   STOKEY_RULES,
   STOKEY_RULES_IGNORE_MIGRATED,
+  STOKEY_RULES_KEEP_CODE_LINK_MIGRATED,
   STOKEY_RULES_OLD,
   STOKEY_WORDS,
   STOKEY_FAB,
@@ -28,11 +29,14 @@ import {
   DEFAULT_TRANBOX_SETTING,
   DEFAULT_IMAGE_TRANSLATE_SETTING,
   DEFAULT_MOUSE_HOVER_SETTING,
+  OPT_STYLE_ALL,
   normalizeApiThinkingSettings,
   KV_SETTING_KEY,
   KV_RULES_KEY,
   KV_WORDS_KEY,
 } from "../config";
+import { resolveIconStyle } from "../styles/iconStyleStore";
+import { resolveIconColorHex } from "../styles/m3";
 import { isExt, isGm } from "./client";
 import { browser } from "./browser";
 import { logger } from "./log";
@@ -547,9 +551,21 @@ const mergeSettingWithDefault = (setting) => {
     version: setting?.version ?? DEFAULT_SETTING.version,
   };
 
-  // 设置读取时只在内存中归一化一次，避免每次请求重复解析模型能力。
+  const styleCycle = Array.isArray(mergedSetting.styleCycle)
+    ? mergedSetting.styleCycle
+    : DEFAULT_SETTING.styleCycle;
+  const availableStyles = new Set([
+    ...OPT_STYLE_ALL,
+    ...(Array.isArray(mergedSetting.customStyles)
+      ? mergedSetting.customStyles.map((style) => style?.styleSlug)
+      : []),
+  ]);
   return {
     ...mergedSetting,
+    styleCycle: [...new Set(styleCycle)].filter(
+      (slug) => typeof slug === "string" && availableStyles.has(slug)
+    ),
+    // 在读取设置时统一归一化，避免每次请求重复解析模型能力。
     transApis: normalizeApiThinkingSettings(mergedSetting.transApis),
   };
 };
@@ -633,6 +649,41 @@ export const runDataMigration = async () => {
       await transaction.setObj(STOKEY_RULES, nextRules);
       await transaction.setObj(STOKEY_RULES_IGNORE_MIGRATED, true);
     });
+    await withTransaction(async (transaction) => {
+      if (!(await transaction.getObj(STOKEY_RULES_IGNORE_MIGRATED))) return;
+      if (await transaction.getObj(STOKEY_RULES_KEEP_CODE_LINK_MIGRATED))
+        return;
+      const rules = await transaction.getObj(STOKEY_RULES);
+      const globalRule = Array.isArray(rules)
+        ? rules.find((rule) => rule.pattern === "*")
+        : null;
+      if (globalRule && typeof globalRule.keepSelector === "string") {
+        let selectors;
+        try {
+          selectors = splitSelectorList(globalRule.keepSelector);
+        } catch (err) {
+          logger
+            .child("storage")
+            .warn("Skipping invalid keepSelector code-link migration:", err);
+          return;
+        }
+        const patchMode = selectors.some((item) => /^[+-]/.test(item));
+        if (!patchMode && selectors.includes("a:has(code)")) {
+          // 仅移除旧版全局默认带入的 a:has(code)，避免覆盖增量补丁或复合选择器（如 a:has(code, cite)）
+          const nextGlobal = {
+            ...globalRule,
+            keepSelector: selectors
+              .filter((selector) => selector !== "a:has(code)")
+              .join(", "),
+          };
+          const nextRules = rules.map((rule) =>
+            rule === globalRule ? nextGlobal : rule
+          );
+          await transaction.setObj(STOKEY_RULES, nextRules);
+        }
+      }
+      await transaction.setObj(STOKEY_RULES_KEEP_CODE_LINK_MIGRATED, true);
+    });
   } catch (err) {
     logger.child("storage").warn("Selector migration failed:", err);
     return false;
@@ -688,6 +739,13 @@ export const normalizeStoredSetting = (rawSetting) => {
   if (typeof setting.darkMode === "boolean") {
     setting = { ...setting, darkMode: setting.darkMode ? "dark" : "light" };
   }
+
+  // 图标外观键归一：非法/缺省值回落默认（与 darkMode 布尔兼容同落点）。
+  setting = {
+    ...setting,
+    iconStyle: resolveIconStyle(setting.iconStyle),
+    iconColor: resolveIconColorHex(setting.iconColor),
+  };
 
   return mergeSettingWithDefault(setting);
 };

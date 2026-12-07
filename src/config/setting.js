@@ -20,7 +20,13 @@ import {
 } from "./prompt";
 import { GLOBAL_KEY } from "./rules";
 import { defaultServices } from "./defaultServices";
-import { DEFAULT_CUSTOM_STYLES } from "./styles";
+import {
+  DEFAULT_CUSTOM_STYLES,
+  OPT_STYLE_FUZZY,
+  OPT_STYLE_NONE,
+} from "./styles";
+import { DEFAULT_ICON_STYLE } from "../styles/iconStyleStore";
+import { DEFAULT_ICON_COLOR } from "../styles/m3";
 
 // --- 默认系统快捷键映射 ---
 export const OPT_SHORTCUT_TRANSLATE = "toggleTranslate"; // 切换整页双语翻译
@@ -312,6 +318,7 @@ export const DEFAULT_FILE_TRANSLATE_SETTING = {
     promptSlug: "",
     vlmPromptSlug: "",
     recognitionService: null,
+    layoutApiSlug: "", // Empty disables independent layout analysis for file images.
     fontFamily: "default",
   },
   markdown: {
@@ -358,6 +365,8 @@ export const DEFAULT_SETTING = {
   // 输入框拉伸手柄样式（14 选 1，见 StylesSetting 页说明）
   textareaGripStyle: "concentric-smooth",
   darkMode: "auto", // 主题外观模式 ("light" 浅色, "dark" 深色, "auto" 跟随浏览器系统)
+  iconStyle: DEFAULT_ICON_STYLE, // 图标风格（"lucide" Lucide 描边，"mui" MUI 经典）
+  iconColor: DEFAULT_ICON_COLOR, // 主题色（莫兰迪环规范 Hex，见 src/styles/m3.js ICON_COLOR_PRESETS）
   uiLang: "en", // 插件设置面板界面的显示语言
   // fetchLimit: DEFAULT_FETCH_LIMIT, // 最大任务数量(移至rule，作废)
   // fetchInterval: DEFAULT_FETCH_INTERVAL, // 任务间隔时间(移至rule，作废)
@@ -406,4 +415,5 @@ export const DEFAULT_SETTING = {
   logLevel: LogLevel.INFO.value, // 扩展运行时的全局调试日志级别
   rootMargin: 500, // 滚动翻译机制触发时，段落距离屏幕视口边界的触发高度 (px)
   customStyles: DEFAULT_CUSTOM_STYLES, // 用于个性化译文表现的自定义 CSS 样式规则列表
+  styleCycle: [OPT_STYLE_NONE, OPT_STYLE_FUZZY],
 };

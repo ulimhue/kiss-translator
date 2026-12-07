@@ -38,6 +38,7 @@ jest.mock("./captionCache", () => ({
 
 const mockAcquire = jest.fn();
 const mockUiOptions = [];
+const mockUiInstances = [];
 const mockProviders = [];
 const mockCancel = jest.fn();
 let mockCapture;
@@ -147,7 +148,10 @@ jest.mock("../apis/index.js", () => ({
 }));
 
 jest.mock("../apis/history.js", () => ({ clearMsgHistory: jest.fn() }));
-jest.mock("../libs/docInfo.js", () => ({ getDocInfo: () => ({}) }));
+let mockDocInfo = {};
+jest.mock("../libs/docInfo.js", () => ({
+  getDocInfo: () => ({ ...mockDocInfo }),
+}));
 
 jest.mock("./youtubePlayerUi.js", () => ({
   CONTROLS_SELECTOR: ".controls",
@@ -164,8 +168,10 @@ jest.mock("./youtubePlayerUi.js", () => ({
         ).YouTubePlayerUi)(options);
         ui.injectToggleButton = jest.fn();
         ui.updateMenuProps = jest.fn();
+        mockUiInstances.push(ui);
         return ui;
       }
+      mockUiInstances.push(this);
     }
     injectToggleButton = jest.fn();
     removeToggleButton = jest.fn();
@@ -189,6 +195,8 @@ jest.mock("./youtubeSubtitleProcessing.js", () => ({
   builtinSegment: jest.fn(),
   formatSubtitles: jest.fn(),
   getFromLang: () => "en",
+  isAsrCaptionTrack: jest.requireActual("./youtubeSubtitleProcessing.js")
+    .isAsrCaptionTrack,
   prepareTimedTextEvents: jest.fn(),
 }));
 
@@ -208,6 +216,7 @@ jest.mock("./BilingualSubtitleManager.js", () => ({
     destroy = jest.fn();
     appendSubtitles = jest.fn();
     repairChunkTranslations = jest.fn();
+    setIsAdPlaying = jest.fn();
   },
 }));
 
@@ -326,12 +335,14 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     mockManagerSettings.length = 0;
     mockManagers.length = 0;
     mockUiOptions.length = 0;
+    mockUiInstances.length = 0;
     mockIsAd = false;
     mockSnapshotReady = true;
     mockAsrControllers.length = 0;
     mockDelayAsr = false;
     mockAsrSupported = true;
     mockRealUi = false;
+    mockDocInfo = {};
     mockTrack = { languageCode: "en", vssId: "a.en", kind: "asr" };
     window.history.replaceState({}, "", "/watch?v=video-1");
     document.body.innerHTML =
@@ -438,6 +449,35 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
     create();
     await flushPromises();
     expect(mockAcquire).toHaveBeenCalledTimes(2);
+  });
+
+  test("ad end does not hide native captions before bilingual subtitles start", async () => {
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ad"><div class="ytp-ad-player-overlay-layout"></div></div><div class="ytp-right-controls"><button class="ytp-subtitles-button" aria-pressed="true"></button></div></div>';
+    mockAcquire.mockImplementationOnce(() => new Promise(() => {}));
+    create();
+    await flushPromises();
+    const playerUi = mockUiInstances.at(-1);
+    expect(mockManagers).toHaveLength(0);
+
+    document.querySelector(".ytp-ad-player-overlay-layout").remove();
+    await flushPromises();
+    expect(playerUi.hideYtCaption).not.toHaveBeenCalled();
+  });
+
+  test("ad end still hides native captions while bilingual subtitles are active", async () => {
+    document.body.innerHTML =
+      '<div id="movie_player"><video></video><div class="ad"><div class="ytp-ad-player-overlay-layout"></div></div><div class="ytp-right-controls"><button class="ytp-subtitles-button" aria-pressed="true"></button></div></div>';
+    create();
+    await flushPromises();
+    await flushPromises();
+    const playerUi = mockUiInstances.at(-1);
+    expect(mockManagers).toHaveLength(1);
+
+    playerUi.hideYtCaption.mockClear();
+    document.querySelector(".ytp-ad-player-overlay-layout").remove();
+    await flushPromises();
+    expect(playerUi.hideYtCaption).toHaveBeenCalledTimes(1);
   });
 
   test("a slow cache lookup cannot restore the previous video after navigation", async () => {
@@ -1743,5 +1783,138 @@ describe("YouTubeCaptionProvider acquisition lifecycle", () => {
 
     // 防抖后只执行一次重译
     expect(eventsToSubtitles).toHaveBeenCalledTimes(2);
+  });
+
+  test("passes track ASR status to prepareTimedTextEvents", async () => {
+    mockTrack = { languageCode: "en", vssId: "a.en", kind: "asr" };
+    create();
+    await flushPromises();
+    await flushPromises();
+
+    expect(prepareTimedTextEvents).toHaveBeenCalledWith(
+      expect.any(Array),
+      "en",
+      { isAsr: true }
+    );
+
+    mockProviders.splice(0).forEach((p) => p.destroy());
+    prepareTimedTextEvents.mockClear();
+
+    mockTrack = { languageCode: "en", vssId: ".en", kind: "" };
+    create();
+    await flushPromises();
+    await flushPromises();
+
+    expect(prepareTimedTextEvents).toHaveBeenCalledWith(
+      expect.any(Array),
+      "en",
+      { isAsr: false }
+    );
+  });
+
+  test("re-enabling CC after toggling it off mid-translation restarts segmentation instead of sticking on processingId", async () => {
+    let resolveFirst;
+    eventsToSubtitles
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockResolvedValueOnce([
+        [{ start: 0, end: 1000, text: "hello", translation: "你好" }],
+        100,
+        null,
+      ]);
+
+    create();
+    await flushPromises();
+    await flushPromises();
+    expect(eventsToSubtitles).toHaveBeenCalledTimes(1);
+
+    const ccBtn = document.querySelector(".ytp-subtitles-button");
+    ccBtn.dispatchEvent(new Event("pointerdown"));
+    ccBtn.setAttribute("aria-pressed", "false");
+    await flushPromises();
+
+    // Even if the cancelled first run settles later, it must not block the new run.
+    resolveFirst?.([[], 0, null]);
+    await flushPromises();
+
+    ccBtn.dispatchEvent(new Event("pointerdown"));
+    ccBtn.setAttribute("aria-pressed", "true");
+    await flushPromises();
+    await flushPromises();
+
+    expect(eventsToSubtitles).toHaveBeenCalledTimes(2);
+    expect(mockManagers.length).toBeGreaterThan(0);
+  });
+
+  test("still runs AI context enrichment with full transcript when getDocInfo already has a DOM summary", async () => {
+    mockDocInfo = {
+      title: "Sample Video Title",
+      description: "Video description",
+      summary: "Raw YouTube DOM description text",
+    };
+    const longTranscript = Array.from(
+      { length: 1200 },
+      (_, i) => `segment${i}`
+    ).join(" ");
+    expect(longTranscript.length).toBeGreaterThan(8000);
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: longTranscript }],
+      flatEvents: [{ start: 0, end: 600000, text: longTranscript }],
+    });
+    apiSummarizeContext.mockResolvedValueOnce("AI extracted video context");
+
+    create({
+      aiContextSlug: "ai",
+      transApis: [{ apiSlug: "ai", apiType: "openai", apiName: "AI" }],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+    expect(apiSummarizeContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        videoId: "video-1",
+        title: "Sample Video Title",
+        transcript: longTranscript,
+      })
+    );
+    expect(eventsToSubtitles.mock.calls[0][0].docInfo.summary).toBe(
+      "AI extracted video context"
+    );
+  });
+
+  test("samples head, middle, and tail when transcript exceeds 60000 characters", async () => {
+    const headMarker = "HEAD_TOPIC_NEBULACORE";
+    const middleMarker = "MIDDLE_TOPIC_QUASAR";
+    const tailMarker = "TAIL_TOPIC_HORIZON";
+    const fillerA = "a".repeat(35000);
+    const fillerB = "b".repeat(35000);
+    const oversizedTranscript = `${headMarker} ${fillerA} ${middleMarker} ${fillerB} ${tailMarker}`;
+    expect(oversizedTranscript.length).toBeGreaterThan(60000);
+
+    prepareTimedTextEvents.mockReturnValue({
+      events: [{ text: oversizedTranscript }],
+      flatEvents: [{ start: 0, end: 18000000, text: oversizedTranscript }],
+    });
+    apiSummarizeContext.mockResolvedValueOnce("Sampled context");
+
+    create({
+      aiContextSlug: "ai",
+      transApis: [{ apiSlug: "ai", apiType: "openai", apiName: "AI" }],
+    });
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiSummarizeContext).toHaveBeenCalledTimes(1);
+    const sentTranscript = apiSummarizeContext.mock.calls[0][0].transcript;
+    expect(sentTranscript.length).toBeLessThanOrEqual(60000);
+    expect(sentTranscript).toContain(headMarker);
+    expect(sentTranscript).toContain(middleMarker);
+    expect(sentTranscript).toContain(tailMarker);
+    expect(sentTranscript).toContain("\n...\n");
   });
 });

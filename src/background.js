@@ -48,7 +48,9 @@ import {
   MSG_GET_FRAME_ID,
   MSG_VALIDATE_DOCUMENT,
   CMD_IMAGE_SCREENSHOT,
+  CMD_TRANSLATE_IMAGE,
   MSG_IMAGE_SCREENSHOT,
+  MSG_TRANSLATE_IMAGE,
   MSG_CAPTURE_VISIBLE_TAB,
   MSG_SCREENSHOT_SUPPORT,
   MSG_IMAGE_TRANSLATE_EXECUTE,
@@ -66,7 +68,7 @@ import { fetchHandle, fetchStreamNative } from "./libs/fetch";
 import { handleFetchPort } from "./libs/requestPort";
 import { PORT_FETCH } from "./config/msg";
 import { tryClearCaches, getHttpCache, putHttpCache } from "./libs/cache";
-import { sendTabMsg } from "./libs/msg";
+import { sendTabMsg, sendTopFrameMsg } from "./libs/msg";
 import { trySyncAllSubRules } from "./libs/subRules";
 import { saveRule } from "./libs/rules";
 import { getCurTabId } from "./libs/msg";
@@ -89,6 +91,11 @@ import {
   localAiSettings,
   localAiHost,
 } from "./libs/localAiBackground";
+import { ORIGIN_RULE_START_ID } from "./providers/originRules";
+import {
+  installPluginOriginRules,
+  refreshPluginOriginRules,
+} from "./providers/originRulesBackground";
 import { installProviderRelay } from "./providers/background";
 import { installFileTranslationBackend } from "./fileTranslation/backend";
 import { restoreFileTranslationBridges } from "./fileTranslation/bridgeRecovery";
@@ -192,10 +199,7 @@ async function updateIcon(isActive, tabId) {
 
 // declarativeNetRequest 动态规则的起始 ID 段，避免 ID 冲突
 const CSP_RULE_START_ID = 1;
-const ORI_RULE_START_ID = 10000;
-// 获取扩展自身的请求发起方域名。
-// Chrome 使用扩展 ID，Firefox 使用 moz-extension UUID。
-const EXTENSION_INITIATOR_DOMAIN = new URL(browser.runtime.getURL("")).hostname;
+const ORI_RULE_START_ID = ORIGIN_RULE_START_ID;
 
 // 需要从 HTTP 响应头中移除的 CSP (Content-Security-Policy) 键名，用以允许加载第三方翻译接口脚本/发送翻译请求
 const CSP_REMOVE_HEADERS = [
@@ -510,9 +514,14 @@ async function addContextMenus(contextMenuType = 1) {
     logger.child("background").info("remove contextMenus", err);
   }
 
+  const imageMenu = {
+    id: CMD_TRANSLATE_IMAGE,
+    title: browser.i18n.getMessage("translate_image"),
+    contexts: ["image"],
+  };
   switch (contextMenuType) {
     case 1:
-      // 简易模式：仅提供“双语对照翻译”与“翻译所选文本”，不添加截图翻译以避免 Chrome 自动折叠为二级菜单
+      // 简易模式按右键目标提供单项命令，避免截图翻译与其他命令同时可见而自动折叠。
       browser.contextMenus.create({
         id: CMD_TOGGLE_TRANSLATE,
         title: browser.i18n.getMessage("toggle_translate"),
@@ -523,45 +532,72 @@ async function addContextMenus(contextMenuType = 1) {
         title: browser.i18n.getMessage("translate_selection"),
         contexts: ["selection"],
       });
+      browser.contextMenus.create(imageMenu);
       break;
-    case 2:
-      // 完整模式：额外提供“仅显示翻译”、样式切换、打开独立翻译面板以及进入选项设置页
+    case 2: {
+      const parentId = "translation_menu";
+      const pageContexts = ["page", "selection"];
+      const webpageContexts = [
+        ...pageContexts,
+        "frame",
+        "link",
+        "editable",
+        "image",
+        "video",
+        "audio",
+      ];
+      // 截图可从任意网页目标发起。即使它是唯一可见项，也保留显式父菜单。
+      browser.contextMenus.create({
+        id: parentId,
+        title: browser.i18n.getMessage("app_name"),
+        contexts: webpageContexts,
+      });
       browser.contextMenus.create({
         id: CMD_TOGGLE_TRANSLATE,
+        parentId,
         title: browser.i18n.getMessage("toggle_translate"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       browser.contextMenus.create({
         id: CMD_TOGGLE_TRANSLATE_ONLY,
+        parentId,
         title: browser.i18n.getMessage("toggle_translate_only"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       browser.contextMenus.create({
         id: CMD_TOGGLE_STYLE,
+        parentId,
         title: browser.i18n.getMessage("toggle_style"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       browser.contextMenus.create({
         id: CMD_OPEN_TRANBOX,
+        parentId,
         title: browser.i18n.getMessage("open_tranbox"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
+      browser.contextMenus.create({ ...imageMenu, parentId });
       browser.contextMenus.create({
         id: CMD_IMAGE_SCREENSHOT,
-        title: browser.i18n.getMessage("image_screenshot") || "截图翻译",
-        contexts: ["page", "selection", "image"],
+        parentId,
+        title:
+          browser.i18n.getMessage("image_screenshot_command") || "截图翻译",
+        contexts: webpageContexts,
       });
       browser.contextMenus.create({
         id: "options_separator",
+        parentId,
         type: "separator",
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       browser.contextMenus.create({
         id: CMD_OPEN_OPTIONS,
+        parentId,
         title: browser.i18n.getMessage("open_options"),
-        contexts: ["page", "selection"],
+        contexts: pageContexts,
       });
       break;
+    }
     default:
   }
 }
@@ -575,6 +611,11 @@ async function addContextMenus(contextMenuType = 1) {
  * @param {Array<string>|string} params.orilist 需伪装 Origin 请求头的请求过滤列表
  */
 async function updateCspRules({ csplist, orilist }) {
+  if (orilist !== undefined)
+    await refreshPluginOriginRules().catch((error) =>
+      logger.child("background").warn("Origin rules", error)
+    );
+  if (csplist === undefined) return;
   try {
     // 1. 获取当前所有已注册的动态 DNR 规则
     const oldRules = await browser.declarativeNetRequest.getDynamicRules();
@@ -616,39 +657,6 @@ async function updateCspRules({ csplist, orilist }) {
         },
       }));
       rulesToAdd.push(...newCspRules);
-    }
-
-    // 3. 构造并处理 Origin 请求头重写伪装规则
-    if (orilist !== undefined) {
-      let processedOriList = orilist;
-      if (typeof processedOriList === "string") {
-        processedOriList = processedOriList
-          .split(/\n|,/)
-          .map((url) => url.trim())
-          .filter(Boolean);
-      }
-
-      // 获取所有属于 Origin 修改段的旧规则 ID，准备清理
-      const oldOriRuleIds = oldRules
-        .filter((rule) => rule.id >= ORI_RULE_START_ID)
-        .map((rule) => rule.id);
-      idsToRemove.push(...oldOriRuleIds);
-
-      // 将发往特定翻译源的 xmlhttprequest 请求的 Origin 修改为目标源域名，伪装成同源请求
-      const newOriRules = processedOriList.map((url, index) => ({
-        id: ORI_RULE_START_ID + index,
-        action: {
-          type: "modifyHeaders",
-          requestHeaders: [{ header: "Origin", operation: "set", value: url }],
-        },
-        condition: {
-          urlFilter: url,
-          resourceTypes: ["xmlhttprequest"],
-          // 仅匹配由 Kiss Translator 扩展自身发起的请求。
-          initiatorDomains: [EXTENSION_INITIATOR_DOMAIN],
-        },
-      }));
-      rulesToAdd.push(...newOriRules);
     }
 
     // REVIEW: 批量更新 DNR 规则。在部分不支持 MV3 动态规则的旧浏览器（如旧版 Firefox）中可能会抛错，
@@ -953,7 +961,7 @@ browser.commands?.onCommand?.addListener?.((command) => {
  * 触发时，通过 Chrome 消息管道将对应指令转发给用户所点击页面的前台 Content Script。
  */
 browser?.contextMenus?.onClicked?.addListener?.(
-  ({ menuItemId, selectionText }) => {
+  ({ menuItemId, selectionText, frameId = 0, srcUrl }, tab) => {
     switch (menuItemId) {
       case CMD_TOGGLE_TRANSLATE:
         sendTabMsg(MSG_TRANS_TOGGLE);
@@ -974,7 +982,12 @@ browser?.contextMenus?.onClicked?.addListener?.(
         openOptionsPage();
         break;
       case CMD_IMAGE_SCREENSHOT:
-        sendTabMsg(MSG_IMAGE_SCREENSHOT);
+        if (tab?.id != null) sendTopFrameMsg(MSG_IMAGE_SCREENSHOT, {}, tab.id);
+        break;
+      case CMD_TRANSLATE_IMAGE:
+        if (tab?.id != null && srcUrl) {
+          sendTabMsg(MSG_TRANSLATE_IMAGE, { srcUrl }, { frameId }, tab.id);
+        }
         break;
       default:
     }
@@ -1027,6 +1040,7 @@ async function handleStreamFetch(port, args) {
  * 监听 runtime.onConnect 连接事件。
  * 筛选流式专属端口名 PORT_STREAM_FETCH，监听 start 开始指令并启动 handleStreamFetch 异步流处理程序。
  */
+installPluginOriginRules();
 installProviderRelay();
 browser.runtime.onConnect.addListener((port) => {
   if (port.name === PORT_FETCH) handleFetchPort(port, fetchHandle);

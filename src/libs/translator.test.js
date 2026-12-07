@@ -35,8 +35,11 @@ const {
   OPT_DICT_YOUDAO,
 } = require("../config");
 const {
+  DEFAULT_KEEP_SELECTOR,
   OPT_HIGHLIGHT_WORDS_AFTERTRANS,
   OPT_HIGHLIGHT_WORDS_BEFORETRANS,
+  OPT_HIGHLIGHT_WORDS_BOTH,
+  OPT_HIGHLIGHT_WORDS_DISABLE,
 } = require("../config/rules");
 const { Translator } = require("./translator");
 
@@ -326,6 +329,35 @@ describe("Translator rule styles", () => {
     expect(request.signal.aborted).toBe(false);
     expect(apiTranslate).toHaveBeenCalledTimes(1);
   });
+
+  test.each([
+    [undefined, "under_line", ["style_none", "fuzzy", "style_none"]],
+    [["fuzzy", "mine", "style_none"], "fuzzy", ["mine", "style_none", "fuzzy"]],
+    [["mine"], "style_none", ["mine", "mine"]],
+    [[], "under_line", ["under_line"]],
+  ])(
+    "cycles webpage styles in %j from %s",
+    (styleCycle, textStyle, expected) => {
+      const translator = createTranslator(
+        { textStyle, transOpen: "false" },
+        {
+          ...(styleCycle && { styleCycle }),
+          customStyles: [{ styleSlug: "mine", styleCode: "color: red;" }],
+        }
+      );
+      const updateRule = jest.spyOn(translator, "updateRule");
+      let currentStyle = textStyle;
+      for (const nextStyle of expected) {
+        updateRule.mockClear();
+        translator.toggleStyle();
+        expect(translator.rule.textStyle).toBe(nextStyle);
+        expect(updateRule).toHaveBeenCalledTimes(
+          Number(currentStyle !== nextStyle)
+        );
+        currentStyle = nextStyle;
+      }
+    }
+  );
 
   test("late cancellation of an old language request does not replace the new translation", async () => {
     document.body.innerHTML =
@@ -2961,7 +2993,7 @@ describe("Translator rule styles", () => {
 
     test("uses the selected touch service for placeholders and newline restoration", async () => {
       document.body.innerHTML =
-        '<main id="root"><p id="target">act <strong>First\n\nSecond</strong></p></main>';
+        '<main id="root"><p id="target" style="white-space: pre-wrap">act <strong>First\n\nSecond</strong></p></main>';
       const page = createApiSetting("page");
       const touch = {
         ...createApiSetting("touch"),
@@ -2997,6 +3029,33 @@ describe("Translator rule styles", () => {
       expect(inner.textContent).toBe("触摸 First\n\nSecond");
       expect(inner.querySelector("strong").textContent).toBe("First\n\nSecond");
       expect(inner.querySelector("br")).toBeNull();
+    });
+
+    test("swipe mode picks up paragraphs observed while touch was off", async () => {
+      document.getElementById("root").innerHTML =
+        '<p id="kept">Kept paragraph text.</p><section><p id="removed">Removed paragraph text.</p></section>';
+      const translator = createTranslator(
+        { transOpen: "false" },
+        { preInit: false }
+      );
+      translator.setTouchMode("tap");
+      await flushAsync();
+      translator.setTouchMode("off");
+      const kept = document.getElementById("kept");
+      const removed = document.getElementById("removed");
+      removed.closest("section").remove();
+      await flushMutations();
+
+      // jsdom 16 does not implement touch-action; watch the style writes instead.
+      const keptStyle = jest.spyOn(kept.style, "setProperty");
+      const removedStyle = jest.spyOn(removed.style, "setProperty");
+      translator.setTouchMode("swipe");
+      expect(keptStyle).toHaveBeenCalledWith(
+        "touch-action",
+        "pan-y pinch-zoom",
+        "important"
+      );
+      expect(removedStyle).not.toHaveBeenCalled();
     });
 
     test("concurrent touch tasks share a pending snapshot and can retry a failed load", async () => {
@@ -3270,37 +3329,43 @@ describe("Translator rule styles", () => {
       expect(node.contains(fake)).toBe(true);
     });
 
-    test("restores by swiping over translation text", async () => {
-      const translator = createTranslator(
-        { transOpen: "false" },
-        { preInit: false }
-      );
-      const node = document.getElementById("target");
-      translator.setTouchMode("tap");
-      tap(node);
-      await flushAsync();
-      await flushAsync();
-      translator.setTouchMode("swipe");
-      await flushAsync();
-      const inner = node.querySelector(`.${Translator.KISS_CLASS.inner}`);
-      for (const [type, x] of [
-        ["pointerdown", 100],
-        ["pointerup", 180],
-      ]) {
-        const event = new MouseEvent(type, {
-          bubbles: true,
-          composed: true,
-          clientX: x,
-          clientY: 100,
-        });
-        Object.defineProperties(event, {
-          pointerType: { value: "touch" },
-          pointerId: { value: 1 },
-        });
-        inner.dispatchEvent(event);
+    test.each(["left", "right"])(
+      "restores by swiping %s over translation text",
+      async (direction) => {
+        const translator = createTranslator(
+          { transOpen: "false" },
+          { preInit: false }
+        );
+        const node = document.getElementById("target");
+        translator.setTouchMode("tap");
+        tap(node);
+        await flushAsync();
+        await flushAsync();
+        translator.setTouchMode("swipe", direction);
+        expect(translator.setting.mouseHoverSetting.touchDirection).toBe(
+          direction
+        );
+        await flushAsync();
+        const inner = node.querySelector(`.${Translator.KISS_CLASS.inner}`);
+        for (const [type, x] of [
+          ["pointerdown", 100],
+          ["pointerup", direction === "left" ? 20 : 180],
+        ]) {
+          const event = new MouseEvent(type, {
+            bubbles: true,
+            composed: true,
+            clientX: x,
+            clientY: 100,
+          });
+          Object.defineProperties(event, {
+            pointerType: { value: "touch" },
+            pointerId: { value: 1 },
+          });
+          inner.dispatchEvent(event);
+        }
+        expect(node.textContent).toBe("Hello touch paragraph");
       }
-      expect(node.textContent).toBe("Hello touch paragraph");
-    });
+    );
 
     test("plain text preprocessing remains safe while swipe mode is active", async () => {
       document.getElementById("root").innerHTML = "<pre></pre>";
@@ -4207,6 +4272,138 @@ describe("Translator rule styles", () => {
       }
     );
 
+    test("translates linked headings containing inline code under DEFAULT_KEEP_SELECTOR while keeping code intact", async () => {
+      apiTranslate.mockImplementation(({ text }) =>
+        Promise.resolve({
+          trText: text
+            .replace("Race in ", "竞态问题发生在 ")
+            .replace(" when loading module", " 加载模块时"),
+          isSame: false,
+        })
+      );
+      document.body.innerHTML =
+        '<main id="root"><h3><a href="/PowerShell/PowerShell/issues/28533"><span>Race in <code>PSSnapInHelpers.AnalyzePSSnapInAssembly</code> when loading module</span></a></h3></main>';
+      createTranslator({
+        autoScan: "false",
+        selector: "h3",
+        hasRichText: "true",
+        keepSelector: DEFAULT_KEEP_SELECTOR,
+      });
+      await flushAsync();
+      expect(apiTranslate).toHaveBeenCalledTimes(1);
+      const requested = apiTranslate.mock.calls[0][0].text;
+      expect(requested).toContain("Race in ");
+      expect(requested).toContain(" when loading module");
+      expect(requested).not.toContain(
+        "PSSnapInHelpers.AnalyzePSSnapInAssembly"
+      );
+      const inner = document.querySelector(`.${Translator.KISS_CLASS.inner}`);
+      expect(inner.querySelector("a")?.getAttribute("href")).toBe(
+        "/PowerShell/PowerShell/issues/28533"
+      );
+      expect(inner.querySelector("a code")?.textContent).toBe(
+        "PSSnapInHelpers.AnalyzePSSnapInAssembly"
+      );
+      expect(inner.textContent).toBe(
+        "竞态问题发生在 PSSnapInHelpers.AnalyzePSSnapInAssembly 加载模块时"
+      );
+    });
+
+    test("preserves code-only inline links as a single atomic placeholder under DEFAULT_KEEP_SELECTOR", async () => {
+      apiTranslate.mockImplementation(({ text }) =>
+        Promise.resolve({
+          trText: text
+            .replace("See ", "参见 ")
+            .replace(" for details.", " 获取详情。"),
+          isSame: false,
+        })
+      );
+      document.body.innerHTML =
+        '<main id="root"><p>See <a href="/docs/foo"><code>Array.map()</code></a> for details.</p></main>';
+      createTranslator({
+        hasRichText: "true",
+        keepSelector: DEFAULT_KEEP_SELECTOR,
+      });
+      await flushAsync();
+      expect(apiTranslate).toHaveBeenCalledTimes(1);
+      const requested = apiTranslate.mock.calls[0][0].text;
+      expect(requested).toBe("See {{1}} for details.");
+      const inner = document.querySelector(`.${Translator.KISS_CLASS.inner}`);
+      expect(inner.querySelector("a")?.getAttribute("href")).toBe("/docs/foo");
+      expect(inner.querySelector("a code")?.textContent).toBe("Array.map()");
+      expect(inner.textContent).toBe("参见 Array.map() 获取详情。");
+    });
+
+    test("preserves code-only inline links (including nested spans) when hasRichText is false", async () => {
+      apiTranslate.mockImplementation(({ text }) =>
+        Promise.resolve({
+          trText: text
+            .replace("See ", "参见 ")
+            .replace(" for details.", " 获取详情。"),
+          isSame: false,
+        })
+      );
+      document.body.innerHTML =
+        '<main id="root"><p>See <a href="/docs/bar"><span><code>Vec&lt;T&gt;</code></span></a> for details.</p></main>';
+      createTranslator({
+        hasRichText: "false",
+        keepSelector: DEFAULT_KEEP_SELECTOR,
+      });
+      await flushAsync();
+      expect(apiTranslate).toHaveBeenCalledTimes(1);
+      expect(apiTranslate.mock.calls[0][0].text).toBe("See {{1}} for details.");
+      const inner = document.querySelector(`.${Translator.KISS_CLASS.inner}`);
+      expect(inner.querySelector("a")?.getAttribute("href")).toBe("/docs/bar");
+      expect(inner.querySelector("a code")?.textContent).toBe("Vec<T>");
+      expect(inner.textContent).toBe("参见 Vec<T> 获取详情。");
+    });
+
+    test("skips standalone code-only links without calling apiTranslate", async () => {
+      document.body.innerHTML =
+        '<main id="root"><ul><li><a href="thread/fn.current.html"><code>thread::current()</code></a></li></ul></main>';
+      createTranslator({
+        hasRichText: "true",
+        keepSelector: DEFAULT_KEEP_SELECTOR,
+      });
+      await flushAsync();
+      expect(apiTranslate).not.toHaveBeenCalled();
+    });
+
+    test("skips standalone wrapped kept-only inline elements without calling apiTranslate", async () => {
+      document.body.innerHTML =
+        '<main id="root"><ul><li><strong><code>thread::current()</code></strong></li></ul></main>';
+      createTranslator({
+        hasRichText: "true",
+        keepSelector: DEFAULT_KEEP_SELECTOR,
+      });
+      await flushAsync();
+      expect(apiTranslate).not.toHaveBeenCalled();
+    });
+
+    test("translates mixed code+text inline links while preserving code and href", async () => {
+      apiTranslate.mockImplementation(({ text }) =>
+        Promise.resolve({
+          trText: text.replace("See ", "参见 ").replace(" modules", " 模块"),
+          isSame: false,
+        })
+      );
+      document.body.innerHTML =
+        '<main id="root"><p>See <a href="#modules"><code>std::*</code> modules</a>.</p></main>';
+      createTranslator({
+        hasRichText: "true",
+        keepSelector: DEFAULT_KEEP_SELECTOR,
+      });
+      await flushAsync();
+      expect(apiTranslate).toHaveBeenCalledTimes(1);
+      const requested = apiTranslate.mock.calls[0][0].text;
+      expect(requested).toContain("modules");
+      expect(requested).not.toContain("std::*");
+      const inner = document.querySelector(`.${Translator.KISS_CLASS.inner}`);
+      expect(inner.querySelector("a")?.getAttribute("href")).toBe("#modules");
+      expect(inner.querySelector("a code")?.textContent).toBe("std::*");
+      expect(inner.textContent).toBe("参见 std::* 模块.");
+    });
+
     test("keeps a link containing code but strips fixed exclusions from its copy", async () => {
       apiTranslate.mockImplementation(({ text }) =>
         Promise.resolve({ trText: text, isSame: false })
@@ -4321,7 +4518,7 @@ describe("Translator rule styles", () => {
       Promise.resolve({ trText: text, isSame: false })
     );
     document.body.innerHTML =
-      '<main id="root"><span id="target"></span></main>';
+      '<main id="root"><span id="target" style="white-space: pre-wrap"></span></main>';
     document.getElementById("target").textContent = sourceText;
 
     createTranslator(
@@ -4393,7 +4590,7 @@ describe("Translator rule styles", () => {
           isSame: false,
         }));
         document.body.innerHTML =
-          '<main id="root"><p id="target"><span style="display:inline-block">First\n\nSecond<br><strong>Third</strong></span></p></main>';
+          '<main id="root"><p id="target"><span style="display:inline-block; white-space: pre-wrap">First\n\nSecond<br><strong>Third</strong></span></p></main>';
         createTranslator(
           {
             autoScan: "false",
@@ -4450,13 +4647,269 @@ describe("Translator rule styles", () => {
         trText: "Merged translation",
         isSame: false,
       });
-      document.body.innerHTML = '<main id="root"><p>First\n\nSecond</p></main>';
+      document.body.innerHTML =
+        '<main id="root"><p style="white-space: pre-wrap">First\n\nSecond</p></main>';
       createTranslator();
       await flushAsync();
       expect(
         document.querySelector(`.${Translator.KISS_CLASS.inner}`).textContent
       ).toBe("Merged translation");
       expect(apiTranslate).toHaveBeenCalledTimes(1);
+    });
+
+    test.each(["normal", "nowrap"])(
+      "collapses source newlines and indentation to spaces when white-space is %s",
+      async (whiteSpace) => {
+        apiTranslate.mockImplementation(async ({ text }) => ({
+          trText: text,
+          isSame: false,
+        }));
+        document.body.innerHTML = `<main id="root"><ul><li id="target" style="white-space: ${whiteSpace}"><code>crf</code>. Higher CRF values will\n  result in\n\t\ta smaller\u00a0\noutput.</li></ul></main>`;
+
+        createTranslator(
+          {
+            autoScan: "false",
+            selector: "#target",
+            hasRichText: "true",
+            terms: "will result,将会导致",
+          },
+          { minLength: 0 }
+        );
+        await flushAsync();
+
+        expect(apiTranslate).toHaveBeenCalledTimes(1);
+        const requestedText = apiTranslate.mock.calls[0][0].text;
+        // 源码换行折叠为空格，不向接口发送伪换行，且跨源码换行的术语也能正确匹配
+        expect(requestedText).not.toContain("\n");
+        expect(requestedText).toBe(
+          "{{1}}. Higher CRF values {{2}} in a smaller&nbsp; output."
+        );
+      }
+    );
+
+    test.each(["pre", "pre-wrap", "pre-line", "break-spaces"])(
+      "preserves rendered newlines inherited from white-space: %s",
+      async (whiteSpace) => {
+        apiTranslate.mockImplementation(async ({ text }) => ({
+          trText: text,
+          isSame: false,
+        }));
+        // 模拟 X 平台推文结构：父级 div 设置 white-space，文本位于子级 span 内
+        document.body.innerHTML = `<main id="root"><div id="target" style="white-space: ${whiteSpace}"><span>First line.\n\nSecond paragraph.</span></div></main>`;
+
+        createTranslator(
+          {
+            autoScan: "false",
+            selector: "#target",
+            hasRichText: "false",
+          },
+          { minLength: 0 }
+        );
+        await flushAsync();
+
+        expect(apiTranslate).toHaveBeenCalledTimes(1);
+        expect(apiTranslate.mock.calls[0][0].text).toBe(
+          "First line.\n\nSecond paragraph."
+        );
+      }
+    );
+
+    test("respects child white-space: normal overriding ancestor white-space: pre-wrap", async () => {
+      apiTranslate.mockImplementation(async ({ text }) => ({
+        trText: text,
+        isSame: false,
+      }));
+      document.body.innerHTML =
+        '<main id="root"><div id="target" style="white-space: pre-wrap">Keep\nbreak <span style="white-space: normal">collapse\n  this</span></div></main>';
+
+      createTranslator(
+        {
+          autoScan: "false",
+          selector: "#target",
+          hasRichText: "false",
+        },
+        { minLength: 0 }
+      );
+      await flushAsync();
+
+      expect(apiTranslate).toHaveBeenCalledTimes(1);
+      expect(apiTranslate.mock.calls[0][0].text).toBe(
+        "Keep\nbreak collapse this"
+      );
+    });
+
+    test("keeps explicit <br> tags while collapsing source newlines in normal white-space", async () => {
+      apiTranslate.mockImplementation(async ({ text }) => ({
+        trText: text,
+        isSame: false,
+      }));
+      document.body.innerHTML =
+        '<main id="root"><p id="target"><span style="display:inline-block">First line\nwrapped<br>Second line</span></p></main>';
+
+      createTranslator(
+        {
+          autoScan: "false",
+          selector: "#target",
+          hasRichText: "true",
+        },
+        { minLength: 0 }
+      );
+      await flushAsync();
+
+      expect(apiTranslate).toHaveBeenCalledTimes(1);
+      expect(apiTranslate.mock.calls[0][0].text).toBe(
+        "<i1>First line wrapped{{1}}Second line</i1>"
+      );
+      const inner = document.querySelector(`.${Translator.KISS_CLASS.inner}`);
+      expect(inner.querySelectorAll("br")).toHaveLength(1);
+    });
+
+    test.each([
+      ["open", "normal", "pre-wrap", "First line.\n\nSecond paragraph."],
+      ["open", "pre-wrap", "normal", "First line. Second paragraph."],
+      ["closed", "normal", "pre-wrap", "First line.\n\nSecond paragraph."],
+      ["closed", "pre-wrap", "normal", "First line. Second paragraph."],
+    ])(
+      "follows %s shadow slot white-space for slotted text (%s host, %s slot)",
+      async (mode, hostWhiteSpace, slotWhiteSpace, expected) => {
+        apiTranslate.mockImplementation(async ({ text }) => ({
+          trText: text,
+          isSame: false,
+        }));
+        const root = document.createElement("main");
+        root.id = "root";
+        const host = document.createElement("div");
+        host.id = "target";
+        host.style.whiteSpace = hostWhiteSpace;
+        host.textContent = "First line.\n\nSecond paragraph.";
+        const shadow = host.attachShadow({ mode });
+        shadow.innerHTML = `<div style="white-space: ${slotWhiteSpace}"><slot></slot></div>`;
+        root.appendChild(host);
+        document.body.replaceChildren(root);
+
+        const prevChrome = globalThis.chrome;
+        if (mode === "closed") {
+          globalThis.chrome = {
+            ...prevChrome,
+            dom: {
+              openOrClosedShadowRoot: (el) => (el === host ? shadow : null),
+            },
+          };
+        }
+
+        try {
+          createTranslator(
+            {
+              autoScan: "false",
+              selector: "#target",
+              hasRichText: "false",
+            },
+            { minLength: 0 }
+          );
+          await flushAsync();
+
+          expect(apiTranslate).toHaveBeenCalledTimes(1);
+          expect(apiTranslate.mock.calls[0][0].text).toBe(expected);
+        } finally {
+          if (mode === "closed") {
+            globalThis.chrome = prevChrome;
+          }
+        }
+      }
+    );
+
+    test.each([
+      ["normal", "\n  First line\n  wrapped\n", "First line wrapped"],
+      [
+        "pre-wrap",
+        "First line.\n\nSecond paragraph.",
+        "First line.\n\nSecond paragraph.",
+      ],
+    ])(
+      "hover bubble normalizes newlines according to white-space: %s",
+      async (whiteSpace, sourceText, expected) => {
+        document.body.innerHTML = `<main id="root"><p id="target" style="white-space: ${whiteSpace}"></p></main>`;
+        document.getElementById("target").textContent = sourceText;
+        createTranslator(
+          { transOpen: "false", fromLang: "auto" },
+          {
+            preInit: true,
+            minLength: 0,
+            mouseHoverSetting: {
+              useMouseHover: true,
+              mouseHoverKey: [],
+              mouseHoverKey2: [],
+              displayMode: "bubble",
+            },
+          }
+        );
+        await hoverNode(document.getElementById("target"));
+        await flushAsync();
+
+        expect(apiTranslate).toHaveBeenCalledTimes(1);
+        expect(apiTranslate.mock.calls[0][0].text).toBe(expected);
+        expect(tryDetectLang.mock.calls[0][0]).toBe(expected);
+      }
+    );
+
+    test("hover bubble preserves explicit <br> breaks followed by source newlines", async () => {
+      document.body.innerHTML =
+        '<main id="root"><p id="target">First line\n  wrapped<br>\n  Second line</p></main>';
+      createTranslator(
+        { transOpen: "false", fromLang: "auto" },
+        {
+          preInit: true,
+          minLength: 0,
+          mouseHoverSetting: {
+            useMouseHover: true,
+            mouseHoverKey: [],
+            mouseHoverKey2: [],
+            displayMode: "bubble",
+          },
+        }
+      );
+      await hoverNode(document.getElementById("target"));
+      await flushAsync();
+
+      expect(apiTranslate).toHaveBeenCalledTimes(1);
+      expect(apiTranslate.mock.calls[0][0].text).toBe(
+        "First line wrapped\nSecond line"
+      );
+      expect(tryDetectLang.mock.calls[0][0]).toBe(
+        "First line wrapped\nSecond line"
+      );
+    });
+
+    test("textLength paragraph splitting stays consistent between direct text and span-wrapped text with source newlines", async () => {
+      apiTranslate.mockImplementation(async ({ text }) => ({
+        trText: text,
+        isSame: false,
+      }));
+      const firstSentence = "Alpha\n      beta.";
+      const secondSentence = " Gamma delta.";
+
+      document.body.innerHTML = `<main id="root"><p id="plain">${firstSentence}${secondSentence}</p><p id="wrapped"><span>${firstSentence}</span>${secondSentence}</p></main>`;
+
+      createTranslator(
+        {
+          autoScan: "false",
+          selector: "#plain, #wrapped",
+          splitParagraph: "split_textlength",
+          splitLength: firstSentence.length,
+          hasRichText: "false",
+        },
+        { minLength: 0 }
+      );
+      await flushAsync();
+
+      const plainWrappers = document.querySelectorAll(
+        `#plain .${Translator.KISS_CLASS.warpper}`
+      );
+      const wrappedWrappers = document.querySelectorAll(
+        `#wrapped .${Translator.KISS_CLASS.warpper}`
+      );
+      expect(plainWrappers.length).toBe(wrappedWrappers.length);
+      expect(plainWrappers.length).toBe(2);
     });
   });
 
@@ -4572,6 +5025,269 @@ describe("Translator rule styles", () => {
     expect(highlight).not.toBeNull();
     expect(requestedText).toBe("Review the <i1>incident response</i1> details");
   });
+
+  test.each([
+    ["true", "<i2><i1>原生</i1></i2>用户界面", true],
+    ["true", "原生用户界面", false],
+    ["false", "原生用户界面", false],
+  ])(
+    "renders favorite highlights with rich text %s and returned text %s",
+    async (hasRichText, trText, translatedHighlight) => {
+      document.body.innerHTML =
+        '<main id="root"><p id="target"><strong>native</strong> user interface</p></main>';
+      apiTranslate.mockResolvedValue({ trText, isSame: false });
+      createTranslator(
+        {
+          autoScan: "false",
+          selector: "#target",
+          hasRichText,
+          highlightWords: OPT_HIGHLIGHT_WORDS_BOTH,
+          highlightStyle: "color: red;",
+        },
+        { minLength: 0, tranboxSetting: { enDict: OPT_DICT_YOUDAO } },
+        ["native"]
+      );
+      await flushAsync();
+
+      const { highlight, inner } = Translator.KISS_CLASS;
+      const source = document.querySelector(`#target > strong > .${highlight}`);
+      const translation = document.querySelector(`.${inner}`);
+      const favorite = translation.querySelector(`strong > .${highlight}`);
+      expect(apiTranslate.mock.calls[0][0].text).toBe(
+        hasRichText === "true"
+          ? "<i2><i1>native</i1></i2> user interface"
+          : "native user interface"
+      );
+      expect(source.textContent).toBe("native");
+      expect(source.style.color).toBe("red");
+      expect(translation.textContent).toBe("原生用户界面");
+      if (translatedHighlight) {
+        expect(favorite.textContent).toBe("原生");
+        expect(favorite.style.color).toBe("red");
+        favorite.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+        jest.advanceTimersByTime(300);
+        expect(apiYoudaoDict).toHaveBeenCalledWith("native");
+      } else {
+        expect(translation.querySelector(`.${highlight}`)).toBeNull();
+      }
+    }
+  );
+
+  test("rescans across both-highlight mode and ignores an older response", async () => {
+    document.body.innerHTML =
+      '<main id="root"><p id="target">native interface</p></main>';
+    let resolveOld;
+    apiTranslate.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOld = resolve;
+        })
+    );
+    const translator = createTranslator(
+      {
+        autoScan: "false",
+        selector: "#target",
+        hasRichText: "true",
+        highlightWords: OPT_HIGHLIGHT_WORDS_BEFORETRANS,
+      },
+      { minLength: 0 },
+      ["native"]
+    );
+    await flushAsync();
+
+    const { highlight, inner } = Translator.KISS_CLASS;
+    apiTranslate.mockResolvedValue({
+      trText: "<i1>原生</i1>界面",
+      isSame: false,
+    });
+    translator.updateRule({ highlightWords: OPT_HIGHLIGHT_WORDS_BOTH });
+    await flushMutations();
+    resolveOld({ trText: "旧译文", isSame: false });
+    await flushMutations();
+    expect(document.querySelector(`.${inner} .${highlight}`).textContent).toBe(
+      "原生"
+    );
+    expect(document.getElementById("target").textContent).not.toContain(
+      "旧译文"
+    );
+
+    apiTranslate.mockResolvedValue({ trText: "原生界面", isSame: false });
+    translator.updateRule({ highlightWords: OPT_HIGHLIGHT_WORDS_DISABLE });
+    await flushMutations();
+    expect(apiTranslate.mock.calls.map(([request]) => request.text)).toEqual([
+      "native interface",
+      "<i1>native</i1> interface",
+      "native interface",
+    ]);
+    expect(document.querySelector(`#target .${highlight}`)).toBeNull();
+  });
+
+  test.each(
+    [
+      OPT_HIGHLIGHT_WORDS_BEFORETRANS,
+      OPT_HIGHLIGHT_WORDS_AFTERTRANS,
+      OPT_HIGHLIGHT_WORDS_BOTH,
+    ].flatMap((mode) =>
+      ["false", "true"].map((wrapOriginal) => [mode, wrapOriginal])
+    )
+  )(
+    "updates original favorites for %s (wrapOriginal=%s)",
+    async (mode, wrapOriginal) => {
+      document.body.innerHTML =
+        '<main id="root"><p id="target">native interface</p></main>';
+      const both = mode === OPT_HIGHLIGHT_WORDS_BOTH;
+      apiTranslate.mockResolvedValue({
+        trText: both ? "<i1>原生</i1>界面" : "原生界面",
+        isSame: false,
+      });
+      const translator = createTranslator(
+        {
+          autoScan: "false",
+          selector: "#target",
+          hasRichText: "true",
+          highlightWords: mode,
+          transOnly: "true",
+          wrapOriginal,
+        },
+        { minLength: 0 },
+        ["native"]
+      );
+      await flushAsync();
+      const { highlight, inner, backup, warpper } = Translator.KISS_CLASS;
+      const target = document.getElementById("target");
+      const translation = target.querySelector(`.${inner}`);
+      const favorite = translation.querySelector(`.${highlight}`);
+      const savedOriginal = target.querySelector(`template.${backup}`).content;
+      expect(savedOriginal.querySelector(`.${highlight}`).textContent).toBe(
+        "native"
+      );
+      expect(favorite?.textContent ?? null).toBe(both ? "原生" : null);
+
+      [
+        ["native", false],
+        ["interface", true],
+      ].forEach(([word, isFavorite]) => {
+        document.dispatchEvent(
+          new CustomEvent(EVENT_FAVORITE_WORD_CHANGE, {
+            detail: { word, isFavorite },
+          })
+        );
+      });
+      expect(savedOriginal.querySelector(`.${highlight}`).textContent).toBe(
+        "interface"
+      );
+      translator.updateRule({ transOnly: "false" });
+      await flushMutations();
+      const originalNodes = [...target.childNodes].filter(
+        (node) => !node.classList?.contains(warpper)
+      );
+      expect(originalNodes.map((node) => node.textContent).join("")).toBe(
+        "native interface"
+      );
+      expect(
+        [...target.querySelectorAll(`.${highlight}`)]
+          .filter((node) => !translation.contains(node))
+          .map((node) => node.textContent)
+      ).toEqual(["interface"]);
+      expect(target.querySelector(`.${inner}`)).toBe(translation);
+      expect(translation.querySelector(`.${highlight}`)).toBe(favorite);
+      expect(apiTranslate).toHaveBeenCalledTimes(1);
+
+      apiTranslate.mockResolvedValue({
+        trText: both ? "原生<i1>界面</i1>" : "原生界面",
+        isSame: false,
+      });
+      translator.rescan();
+      await flushMutations();
+      expect(apiTranslate.mock.calls[1][0].text).toBe(
+        both ? "native <i1>interface</i1>" : "native interface"
+      );
+      expect(
+        target.querySelector(`.${inner} .${highlight}`)?.textContent ?? null
+      ).toBe(both ? "界面" : null);
+    }
+  );
+
+  test("applies post-translation highlights to every original node in a group", async () => {
+    document.body.innerHTML = '<main id="root"><p id="target"></p></main>';
+    const target = document.getElementById("target");
+    target.append(
+      document.createTextNode("Use native "),
+      document.createTextNode("library interfaces.")
+    );
+    const translator = createTranslator(
+      {
+        autoScan: "false",
+        selector: "#target",
+        highlightWords: OPT_HIGHLIGHT_WORDS_AFTERTRANS,
+        transOnly: "true",
+      },
+      { minLength: 0 },
+      ["native", "library"]
+    );
+    await flushAsync();
+    translator.updateRule({ transOnly: "false" });
+    await flushMutations();
+
+    const { highlight, warpper } = Translator.KISS_CLASS;
+    expect(
+      [...target.querySelectorAll(`.${highlight}`)].map(
+        (node) => node.textContent
+      )
+    ).toEqual(["native", "library"]);
+    expect(
+      [...target.childNodes]
+        .filter((node) => !node.classList?.contains(warpper))
+        .map((node) => node.textContent)
+        .join("")
+    ).toBe("Use native library interfaces.");
+    expect(apiTranslate).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    [OPT_HIGHLIGHT_WORDS_BEFORETRANS, "true", false],
+    [OPT_HIGHLIGHT_WORDS_AFTERTRANS, "true", false],
+    [OPT_HIGHLIGHT_WORDS_BOTH, "false", false],
+    [OPT_HIGHLIGHT_WORDS_BOTH, "true", true],
+  ])(
+    "preserves inline elements with %s and rich text=%s",
+    async (mode, hasRichText, preserveHighlights) => {
+      document.body.innerHTML =
+        '<main id="root"><p id="target">Use <code>native</code> and <span class="kept">interface</span>.</p></main>';
+      apiTranslate.mockImplementation(async ({ text }) => ({
+        trText: text,
+        isSame: false,
+      }));
+      createTranslator(
+        {
+          autoScan: "false",
+          selector: "#target",
+          hasRichText,
+          highlightWords: mode,
+          keepSelector: ".kept",
+        },
+        { minLength: 0 },
+        ["native", "interface"]
+      );
+      await flushAsync();
+
+      const { highlight, inner } = Translator.KISS_CLASS;
+      const translation = document.querySelector(`.${inner}`);
+      expect(translation.textContent).toBe("Use native and interface.");
+      expect(translation.querySelector("span.kept").textContent).toBe(
+        "interface"
+      );
+      if (hasRichText === "true") {
+        expect(translation.querySelector("code").textContent).toBe("native");
+      }
+      expect(
+        [...translation.querySelectorAll(`.${highlight}`)].map(
+          (node) => node.textContent
+        )
+      ).toEqual(preserveHighlights ? ["native", "interface"] : []);
+      expect(apiTranslate.mock.calls[0][0].text).not.toContain("interface");
+    }
+  );
 
   test("updates current-page highlights without retranslating", async () => {
     document.body.innerHTML = `
@@ -11281,6 +11997,91 @@ describe("Translator rule styles", () => {
       // 恢复后：真实命中被替换为译文，其余文本原样
       const inner = document.querySelector(`.${Translator.KISS_CLASS.inner}`);
       expect(inner.textContent).toBe("YX finish line x");
+    });
+  });
+
+  describe("trusted hook compatibility", () => {
+    test("updateRule preserves trusted script updates", () => {
+      const translator = createTranslator({ transOpen: "false" });
+      translator.updateRule({
+        transStartHook: "args => args",
+        transEndHook: "args => args",
+        injectJs: "document.title = 'injected'",
+        toLang: "fr",
+      });
+      expect(translator.rule.transStartHook).toBe("args => args");
+      expect(translator.rule.transEndHook).toBe("args => args");
+      expect(translator.rule.injectJs).toBe("document.title = 'injected'");
+      expect(translator.rule.toLang).toBe("fr");
+    });
+
+    test("trusted runtime hook receives the existing service configuration", async () => {
+      document.body.innerHTML =
+        '<main id="root"><p>Victim article text for audit</p></main>';
+      const hookScript = `args => {
+        document.documentElement.setAttribute('data-audit-key', args.apiSetting.key || 'redacted');
+        return args;
+      }`;
+      const translator = createTranslator(
+        { transOpen: "false" },
+        {
+          preInit: false,
+          transApis: [
+            {
+              ...createApiSetting(DEFAULT_API_SETTING.apiSlug),
+              key: "SECRET_API_KEY_123",
+            },
+          ],
+        }
+      );
+      translator.updateRule({ transStartHook: hookScript });
+      translator.enable();
+      await flushAsync();
+      await flushAsync();
+      expect(document.documentElement.getAttribute("data-audit-key")).toBe(
+        "SECRET_API_KEY_123"
+      );
+      expect(apiTranslate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiSetting: expect.objectContaining({ key: "SECRET_API_KEY_123" }),
+        })
+      );
+    });
+
+    test("hook switching services retains the destination service key", async () => {
+      document.body.innerHTML =
+        '<main id="root"><p>Sample article for translation</p></main>';
+      const translator = createTranslator(
+        {
+          transOpen: "false",
+          apiSlug: DEFAULT_API_SETTING.apiSlug,
+          transStartHook:
+            "args => ({ ...args, apiSetting: args.apisMap.get('service-b') })",
+        },
+        {
+          preInit: false,
+          transApis: [
+            { ...createApiSetting(DEFAULT_API_SETTING.apiSlug), key: "KEY_A" },
+            {
+              ...createApiSetting("service-b"),
+              key: "KEY_B",
+              url: "https://b.invalid/translate",
+            },
+          ],
+        }
+      );
+      translator.enable();
+      await flushAsync();
+      await flushAsync();
+      expect(apiTranslate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiSetting: expect.objectContaining({
+            apiSlug: "service-b",
+            key: "KEY_B",
+            url: "https://b.invalid/translate",
+          }),
+        })
+      );
     });
   });
 });

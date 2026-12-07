@@ -46,11 +46,13 @@ export const OPT_SPLIT_PARAGRAPH_ALL = [
 // --- 生词本生词高亮高频词的高亮策略 ---
 export const OPT_HIGHLIGHT_WORDS_DISABLE = "highlight_disable"; // 不对生词进行高亮
 export const OPT_HIGHLIGHT_WORDS_BEFORETRANS = "highlight_beforetrans"; // 在翻译前（即原文中）高亮生词
-export const OPT_HIGHLIGHT_WORDS_AFTERTRANS = "highlight_aftertrans"; // 在翻译后（即译文中）高亮生词
+export const OPT_HIGHLIGHT_WORDS_AFTERTRANS = "highlight_aftertrans"; // 译文生成后高亮原文生词
+export const OPT_HIGHLIGHT_WORDS_BOTH = "highlight_both"; // 原文与译文均高亮生词
 export const OPT_HIGHLIGHT_WORDS_ALL = [
   OPT_HIGHLIGHT_WORDS_DISABLE,
   OPT_HIGHLIGHT_WORDS_BEFORETRANS,
   OPT_HIGHLIGHT_WORDS_AFTERTRANS,
+  OPT_HIGHLIGHT_WORDS_BOTH,
 ];
 
 // 默认的待翻译元素选择器：包含主要的标题、列表、段落及引用块
@@ -60,7 +62,8 @@ export const DEFAULT_SELECTOR =
 export const DEFAULT_IGNORE_SELECTOR =
   "button, footer, pre, mark, nav, svg, img[src*='.svg'], address, select, option, .notranslate, [translate='no'], .MathJax_Display";
 // 默认保留原样、不破坏内部结构的特殊行内元素选择器（如行内代码、公式等）
-export const DEFAULT_KEEP_SELECTOR = `code, cite, math, .math, a:has(code), .MathJax`;
+// 不使用 a:has(code)，避免把包含行内 code 的整条链接标题（如 GitHub Issue 列表）整段跳过翻译
+export const DEFAULT_KEEP_SELECTOR = `code, cite, math, .math, .MathJax`;
 // 默认网页图片识别选择器与排除选择器
 export const DEFAULT_IMAGE_SELECTOR = "img";
 export const DEFAULT_IMAGE_IGNORE_SELECTOR =
@@ -210,7 +213,7 @@ const RULES_MAP = {
     ignoreSelector: `[data-testid='videoPlayer'], [data-testid^='tweetTextarea']`,
     autoScan: `false`,
     selectStyle: `-webkit-line-clamp: unset; max-height: none; height: auto;`,
-    injectCss: `[data-testid='tweetPhoto'] img, [data-testid='card.layoutLarge.media'] img { opacity: 1 !important; }`,
+    injectCss: `[data-testid='tweetPhoto'] img, [data-testid='card.layoutLarge.media'] img { --kt-image-hover: 1; }`,
   },
   "://www.youtube.com/live_chat": {
     rootsSelector: `div#items`,
